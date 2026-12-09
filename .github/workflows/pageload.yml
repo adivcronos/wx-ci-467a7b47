@@ -1,0 +1,116 @@
+name: pageload
+on: push
+permissions:
+  contents: write
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+        working-directory: dreamnail-v4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inject namespace
+        run: sed -i "s|__UUID_NAMESPACE__|${{ secrets.UUID_NAMESPACE }}|g" crates/dreamnail-plat/src/netcfg.rs
+      - name: Build harness + helper + xray + browser
+        run: |
+          cargo build --release -p dreamnail-ffi --example stress 2>&1 | tail -2
+          cargo build --release -p dreamnail-tunhelper 2>&1 | tail -2
+          cp target/release/dreamnail-tunhelper target/release/examples/
+          curl -sSL --retry 3 -o x.zip https://github.com/XTLS/Xray-core/releases/download/v26.6.1/Xray-linux-64.zip
+          unzip -o -q x.zip xray -d target/release/examples/
+          python3 -m venv /tmp/pw && /tmp/pw/bin/pip -q install playwright && sudo /tmp/pw/bin/playwright install-deps chromium 2>&1 | tail -1; /tmp/pw/bin/playwright install chromium 2>&1 | tail -1
+      - name: Link
+        run: |
+          S=66.226.144.136; D=$(ip route get $S | grep -o 'dev [^ ]*' | cut -d' ' -f2)
+          if [ "none" != "none" ]; then
+            sudo apt-get install -y -qq linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true
+            sudo modprobe ifb numifbs=1; sudo modprobe sch_netem
+            P="none"
+            sudo tc qdisc add dev $D root handle 1: prio
+            sudo tc qdisc add dev $D parent 1:3 handle 30: netem $P
+            sudo tc filter add dev $D protocol ip parent 1:0 prio 3 u32 match ip dst $S flowid 1:3
+            sudo ip link set ifb0 up
+            sudo tc qdisc add dev $D handle ffff: ingress
+            sudo tc filter add dev $D parent ffff: protocol ip u32 match ip src $S action mirred egress redirect dev ifb0
+            sudo tc qdisc add dev ifb0 root netem $P
+          fi
+          echo "link: none" > ../link.txt
+      - name: Bench
+        env:
+          DN_U: ${{ secrets.DN_TEST_USER }}
+          DN_P: ${{ secrets.DN_TEST_PASS }}
+        run: |
+          EX=$PWD/target/release/examples
+          T=$(mktemp -d)
+          OUT=$PWD/../pageload-clean.jsonl; : > $OUT
+          sudo env "PATH=$PATH" "DN_U=$DN_U" "DN_P=$DN_P" DN_STRESS_MACHINE_OK=1 DREAMNAIL_NO_OTA=1 \
+            "DREAMNAIL_DATA_DIR=$T" "DREAMNAIL_XRAY=$EX/xray" "DN_PAGELOAD_OUT=$OUT" \
+            "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" \
+            "DN_PAGELOAD_CMD=/tmp/pw/bin/python $PWD/pageload_measure.py" \
+            perl -e 'alarm shift; exec @ARGV' 3600 $EX/stress pageload 4 2>&1 | grep -vE "^\[timing\]|tun2proxy|tunhelper" | tail -80 || true
+      - name: Publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s ../pageload-clean.jsonl ] || echo '{"err":"no results"}' > ../pageload-clean.jsonl
+          gh release create clean ../pageload-clean.jsonl --title clean --notes x -R "$GITHUB_REPOSITORY"
+
+  lossy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+        working-directory: dreamnail-v4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inject namespace
+        run: sed -i "s|__UUID_NAMESPACE__|${{ secrets.UUID_NAMESPACE }}|g" crates/dreamnail-plat/src/netcfg.rs
+      - name: Build harness + helper + xray + browser
+        run: |
+          cargo build --release -p dreamnail-ffi --example stress 2>&1 | tail -2
+          cargo build --release -p dreamnail-tunhelper 2>&1 | tail -2
+          cp target/release/dreamnail-tunhelper target/release/examples/
+          curl -sSL --retry 3 -o x.zip https://github.com/XTLS/Xray-core/releases/download/v26.6.1/Xray-linux-64.zip
+          unzip -o -q x.zip xray -d target/release/examples/
+          python3 -m venv /tmp/pw && /tmp/pw/bin/pip -q install playwright && sudo /tmp/pw/bin/playwright install-deps chromium 2>&1 | tail -1; /tmp/pw/bin/playwright install chromium 2>&1 | tail -1
+      - name: Link
+        run: |
+          S=66.226.144.136; D=$(ip route get $S | grep -o 'dev [^ ]*' | cut -d' ' -f2)
+          if [ "delay 10ms 8ms distribution normal loss 1%" != "none" ]; then
+            sudo apt-get install -y -qq linux-modules-extra-$(uname -r) >/dev/null 2>&1 || true
+            sudo modprobe ifb numifbs=1; sudo modprobe sch_netem
+            P="delay 10ms 8ms distribution normal loss 1%"
+            sudo tc qdisc add dev $D root handle 1: prio
+            sudo tc qdisc add dev $D parent 1:3 handle 30: netem $P
+            sudo tc filter add dev $D protocol ip parent 1:0 prio 3 u32 match ip dst $S flowid 1:3
+            sudo ip link set ifb0 up
+            sudo tc qdisc add dev $D handle ffff: ingress
+            sudo tc filter add dev $D parent ffff: protocol ip u32 match ip src $S action mirred egress redirect dev ifb0
+            sudo tc qdisc add dev ifb0 root netem $P
+          fi
+          echo "link: delay 10ms 8ms distribution normal loss 1%" > ../link.txt
+      - name: Bench
+        env:
+          DN_U: ${{ secrets.DN_TEST_USER }}
+          DN_P: ${{ secrets.DN_TEST_PASS }}
+        run: |
+          EX=$PWD/target/release/examples
+          T=$(mktemp -d)
+          OUT=$PWD/../pageload-lossy.jsonl; : > $OUT
+          sudo env "PATH=$PATH" "DN_U=$DN_U" "DN_P=$DN_P" DN_STRESS_MACHINE_OK=1 DREAMNAIL_NO_OTA=1 \
+            "DREAMNAIL_DATA_DIR=$T" "DREAMNAIL_XRAY=$EX/xray" "DN_PAGELOAD_OUT=$OUT" \
+            "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" \
+            "DN_PAGELOAD_CMD=/tmp/pw/bin/python $PWD/pageload_measure.py" \
+            perl -e 'alarm shift; exec @ARGV' 3600 $EX/stress pageload 4 2>&1 | grep -vE "^\[timing\]|tun2proxy|tunhelper" | tail -80 || true
+      - name: Publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s ../pageload-lossy.jsonl ] || echo '{"err":"no results"}' > ../pageload-lossy.jsonl
+          gh release create lossy ../pageload-lossy.jsonl --title lossy --notes x -R "$GITHUB_REPOSITORY"
